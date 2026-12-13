@@ -129,6 +129,149 @@ class AggregateTest(unittest.TestCase):
         self.assertAlmostEqual(day[0].forbrukning, 10 + 5 + 3)
 
 
+_VECKA = "USAGE_PERIOD_TYPE_WEEKLY"
+
+
+def _lokal(year: int, month: int, day: int, hour: int = 12, minute: int = 0) -> datetime:
+    """Noon (or a given hour) on a calendar day in the machine's local zone."""
+    tz = datetime.now().astimezone().tzinfo
+    return datetime(year, month, day, hour, minute, tzinfo=tz)
+
+
+def _rad(
+    tid: datetime,
+    kalla: str,
+    procent: float | None,
+    period: str | None,
+    *,
+    ok: bool = True,
+) -> Row:
+    return Row(tid, kalla, procent, None, None, None, period, ok, None if ok else "timeout")
+
+
+def _tabell(page: str, heading: str) -> str:
+    start = page.index(f"<h2>{heading}</h2>")
+    end = page.index("</section>", start)
+    return page[start:end]
+
+
+def _forsta_rad(section: str) -> list[str]:
+    body = section.split("<tbody>", 1)[1].split("</tr>", 1)[0]
+    return re.findall(r"<td[^>]*>(.*?)</td>", body)
+
+
+class UtilizationTest(unittest.TestCase):
+    def test_veckokvot_over_en_manad_med_flera_aterstallningar(self) -> None:
+        # Four full weeks of +10 per day, then a reset and one larger step.
+        # Deltas sum to 300 over 30 measured days. Available is (30 / 7) × 100,
+        # so utilization is 70% and quota used is 3.00. Four resets.
+        week = [10, 20, 30, 40, 50, 60, 70]
+        percents = week * 4 + [10, 30]
+        rows = [
+            _rad(_lokal(2026, 11, day), "grok-bot", percent, _VECKA)
+            for day, percent in enumerate(percents, start=1)
+        ]
+        month = buckets(rows, "month")
+        self.assertEqual(len(month), 1)
+        bucket = month[0]
+        self.assertEqual(bucket.dagar, 30)
+        self.assertAlmostEqual(bucket.fonster_timmar, 24 * 7)
+        self.assertEqual(bucket.aterstallningar, 4)
+        self.assertAlmostEqual(bucket.forbrukning, 300)
+        self.assertAlmostEqual(bucket.utnyttjande, 70)
+        self.assertAlmostEqual(bucket.kvot_anvand, 3)
+        self.assertGreater(bucket.utnyttjande, 0)
+
+        page = render(rows, now=_lokal(2026, 11, 30, 18))
+        cells = _forsta_rad(_tabell(page, "Utilization per month"))
+        self.assertEqual(cells[2], "70.0%")
+        self.assertEqual(cells[3], "3.00")
+        self.assertNotIn(",", cells[3])
+
+    def test_codex_5h_och_annan_kalla_med_samma_fonster(self) -> None:
+        # Three local days, one 5 h window shown per day: 0% then 48%.
+        # The first reading of the series adds nothing; each later day resets
+        # to 0 (delta 0) and climbs to 48. Used is 144.
+        # Available is 3 × (24 / 5) × 100 = 1440, so utilization is 10%
+        # and quota used is 1.44. A source that is not Codex, with the same
+        # period type, uses the same window length.
+        rows = []
+        for day in (10, 11, 12):
+            rows.append(_rad(_lokal(2026, 11, day, 12), "codex:5h", 0, "5h"))
+            rows.append(_rad(_lokal(2026, 11, day, 18), "codex:5h", 48, "5h"))
+            rows.append(_rad(_lokal(2026, 11, day, 12), "egen-kalla", 0, "5h"))
+            rows.append(_rad(_lokal(2026, 11, day, 18), "egen-kalla", 48, "5h"))
+        found = {item.kalla: item for item in buckets(rows, "month")}
+        self.assertEqual(set(found), {"codex:5h", "egen-kalla"})
+        for bucket in found.values():
+            self.assertEqual(bucket.dagar, 3)
+            self.assertAlmostEqual(bucket.fonster_timmar, 5)
+            self.assertEqual(bucket.aterstallningar, 2)
+            self.assertAlmostEqual(bucket.forbrukning, 144)
+            self.assertAlmostEqual(bucket.utnyttjande, 10)
+            self.assertAlmostEqual(bucket.kvot_anvand, 1.44)
+        self.assertAlmostEqual(found["codex:5h"].utnyttjande, found["egen-kalla"].utnyttjande)
+
+        page = render(rows, now=_lokal(2026, 11, 12, 20))
+        cells = _forsta_rad(_tabell(page, "Utilization per month"))
+        self.assertEqual(cells[2], "10.0%")
+        self.assertEqual(cells[3], "1.44")
+
+    def test_dagstabell_en_matt_dag(self) -> None:
+        # One local day, weekly window: 10% then 20%. The first reading adds
+        # nothing, so used is 10. Available is (1 / 7) × 100, utilization is 70%,
+        # quota used is 0.10. A failed reading the next day is not a measured day.
+        rows = [
+            _rad(_lokal(2026, 11, 15, 12), "grok-bot", 10, _VECKA),
+            _rad(_lokal(2026, 11, 15, 18), "grok-bot", 20, _VECKA),
+            _rad(_lokal(2026, 11, 16, 12), "grok-bot", 99, _VECKA, ok=False),
+        ]
+        day = buckets(rows, "day")
+        self.assertEqual(len(day), 1)
+        bucket = day[0]
+        self.assertEqual(bucket.dagar, 1)
+        self.assertAlmostEqual(bucket.fonster_timmar, 24 * 7)
+        self.assertAlmostEqual(bucket.forbrukning, 10)
+        self.assertAlmostEqual(bucket.utnyttjande, 70)
+        self.assertAlmostEqual(bucket.kvot_anvand, 0.10)
+
+        page = render(rows, now=_lokal(2026, 11, 16, 18))
+        section = _tabell(page, "Utilization per day")
+        cells = _forsta_rad(section)
+        self.assertEqual(cells[2], "70.0%")
+        self.assertEqual(cells[3], "0.10")
+        self.assertIn("Utilization", section)
+        self.assertIn("(24 / window hours)", section)
+        self.assertIn("not capped at 100%", section)
+        self.assertIn("Quota used", section)
+        self.assertIn("colspan='7'", render([], now=_lokal(2026, 11, 16, 18)))
+
+    def test_over_100_klipps_inte(self) -> None:
+        # Seven measured days, so a weekly quota has 100 points available.
+        # An extra reset makes used 150. Utilization stays 150%, quota used 1.50.
+        percents = [0, 40, 80, 100, 20, 40, 50]
+        rows = [
+            _rad(_lokal(2026, 11, day), "grok-bot", percent, _VECKA)
+            for day, percent in enumerate(percents, start=2)
+        ]
+        week = buckets(rows, "week")
+        self.assertEqual(len(week), 1)
+        bucket = week[0]
+        self.assertEqual(bucket.dagar, 7)
+        self.assertEqual(bucket.aterstallningar, 1)
+        self.assertAlmostEqual(bucket.forbrukning, 150)
+        self.assertAlmostEqual(bucket.tillgangligt, 100)
+        self.assertAlmostEqual(bucket.utnyttjande, 150)
+        self.assertGreater(bucket.utnyttjande, 100)
+        self.assertAlmostEqual(bucket.kvot_anvand, 1.50)
+
+        page = render(rows, now=_lokal(2026, 11, 8, 18))
+        cells = _forsta_rad(_tabell(page, "Utilization per week"))
+        self.assertEqual(cells[2], "150.0%")
+        self.assertEqual(cells[3], "1.50")
+        self.assertNotIn(",", cells[3])
+
+
 class ReportTest(unittest.TestCase):
     def test_demo_har_minst_tva_punkter_och_ingen_extern_resurs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,8 +295,12 @@ class ReportTest(unittest.TestCase):
             self.assertNotIn("eyJ", text)
             page = render(rows, demo=True)
             self.assertIn("<svg", page)
-            self.assertIn("Usage per week", page)
-            self.assertIn("Usage per month", page)
+            self.assertIn("Utilization per day", page)
+            self.assertIn("Utilization per week", page)
+            self.assertIn("Utilization per month", page)
+            self.assertNotIn("Usage per day", page)
+            self.assertNotIn("Usage per week", page)
+            self.assertNotIn("Usage per month", page)
 
 
 def _kanal(value: int) -> float:

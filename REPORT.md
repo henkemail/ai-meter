@@ -39,7 +39,7 @@ Date: 2026-11-12. Starting point: kDolphin/grok-usage commit
   and a decimal comma is accepted in the percent.
 - `report.html` (or `rapport.html` in an existing `ai-matare` data directory) is a standalone file with no network calls. It shows
   a chart for the last 48 hours, a chart per day, and tables for
-  usage per day, week, and month.
+  utilization per day, week, and month.
 
 ## Compatibility
 

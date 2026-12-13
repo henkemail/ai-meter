@@ -127,8 +127,8 @@ The SQLite file, logs, `.env`, and generated HTML that contains measurements are
 ## The report
 
 - Charts: every measurement from the last 48 hours, and the last measurement per day for two months
-- Tables: usage per day, week, and month, one row per source
-- Usage is how many percentage points the quota rose between two measurements
+- Tables: utilization per day, week, and month, one row per source
+- Utilization is used percentage points divided by the standard quota available over the measured days. Quota used is that usage in quota units (used / 100)
 - If the percent drops by more than one point, that counts as a reset, not as negative usage
 - The sources are separate pools. Do not add SuperGrok, Grok Bot, and Codex together
 - Codex shows data age, the time since the log timestamp. With no data the page says "Codex: no data yet"

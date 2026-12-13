@@ -142,8 +142,8 @@ def _fmt_pct(value: float | None) -> str:
     return f"{value:.1f}%"
 
 
-def _fmt_delta(value: float) -> str:
-    return f"{value:.1f}"
+def _fmt_kvot(value: float) -> str:
+    return f"{value:.2f}"
 
 
 def format_alder(seconds: float) -> str:
@@ -433,13 +433,14 @@ def _table(rows: list[Row], kind: str, heading: str) -> str:
     found = buckets(rows, kind)
     body = []
     if not found:
-        body.append("<tr><td colspan='6' class='empty'>No measurements yet.</td></tr>")
+        body.append("<tr><td colspan='7' class='empty'>No measurements yet.</td></tr>")
     for bucket in found:
         body.append(
             "<tr>"
             f"<td>{_esc(bucket.etikett)}</td>"
             f"<td>{_esc(source_label(bucket.kalla))}</td>"
-            f"<td class='num'>{_fmt_delta(bucket.forbrukning)}</td>"
+            f"<td class='num'>{_fmt_pct(bucket.utnyttjande)}</td>"
+            f"<td class='num'>{_fmt_kvot(bucket.kvot_anvand)}</td>"
             f"<td class='num'>{_fmt_pct(bucket.start_procent)}</td>"
             f"<td class='num'>{_fmt_pct(bucket.slut_procent)}</td>"
             f"<td class='num'>{bucket.aterstallningar}</td>"
@@ -448,12 +449,19 @@ def _table(rows: list[Row], kind: str, heading: str) -> str:
     return (
         f"<section class='card'><h2>{_esc(heading)}</h2>"
         "<table><thead><tr>"
-        "<th>Period</th><th>Source</th><th>Usage</th>"
+        "<th>Period</th><th>Source</th><th>Utilization</th><th>Quota used</th>"
         "<th>First %</th><th>Last %</th><th>Resets</th>"
         "</tr></thead><tbody>"
         + "".join(body)
         + "</tbody></table>"
-        "<p class='note'>Usage is percentage points between measurements. "
+        "<p class='note'>Utilization is used percentage points divided by the standard "
+        "quota available over the measured days, in percent. "
+        "Available is measured days × (24 / window hours) × 100: "
+        "a weekly window is 168 hours, so (measured days / 7) × 100, "
+        "and a 5-hour window is measured days × (24 / 5) × 100. "
+        "Measured days are the distinct local dates with a successful reading. "
+        "The figure is not capped at 100%; an extra reset or purchased quota can go higher. "
+        "Quota used is that usage in quota units (used / 100). "
         "Different sources are different pools and should not be added together. "
         "Grok Bot is shown as a total, because the usage report is not split per bot.</p>"
         "</section>"
@@ -1026,9 +1034,9 @@ def render(rows: list[Row], *, demo: bool = False, now: datetime | None = None) 
   {_prognos_avsnitt(rows, clock)}
   {_chart(rows, mode="timme", now=clock)}
   {_chart(rows, mode="day", now=clock)}
-  {_table(rows, "day", "Usage per day")}
-  {_table(rows, "week", "Usage per week")}
-  {_table(rows, "month", "Usage per month")}
+  {_table(rows, "day", "Utilization per day")}
+  {_table(rows, "week", "Utilization per week")}
+  {_table(rows, "month", "Utilization per month")}
 </main>
 </body>
 </html>
