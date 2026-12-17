@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -10,7 +11,14 @@ from urllib.parse import quote
 
 from ai_meter.aggregate import buckets
 from ai_meter.db import Row
-from ai_meter.prognos import Prognos, femtimmarsprognoser, prognoser, skiljer_sig
+from ai_meter.prognos import (
+    Prognos,
+    femtimmarsprognoser,
+    med_nattpaus,
+    nattpaus_tillampas,
+    prognoser,
+    skiljer_sig,
+)
 from ai_meter.labels import (
     COLORS,
     DARK_COLORS,
@@ -556,29 +564,81 @@ def _prognos_avsnitt(rows: list[Row], now: datetime) -> str:
         "<p class='note'>Average rate from 0% at the start of the period, seven days before reset, "
         "drawn out to the reset date. If the rate over the last 48 hours differs by more than 20% "
         "that figure is mentioned too. A solid line is measured, a dashed line is the forecast, "
-        "and the horizontal line is the 100% cap.</p>"
+        "and the horizontal line is the 100% cap. With Exclude night (00–08) on, the average rate "
+        "counts only the hours outside 00–08 local time, both since the start of the period and in "
+        "the whole period.</p>"
         "<div class='forecasts'>"
-        + "".join(_prognos_kort(item) for item in found)
+        + "".join(
+            _prognos_kort(item, f" data-kalla='{_esc(item.kalla)}'" if _har_natt(item) else "")
+            for item in found
+        )
         + "</div></section>"
+        + _json_script(
+            "nattpaus-vecka",
+            [_vecka_natt_post(item) for item in found if _har_natt(item)],
+        )
     )
 
 
-def _prognos_kort(item: Prognos) -> str:
+def _ms(dt: datetime | None) -> int | None:
+    return None if dt is None else int(round(_aware(dt).timestamp() * 1000))
+
+
+def _vecka_natt_post(item: Prognos) -> dict[str, object]:
+    """Numbers the page needs to redraw one weekly forecast card with the night pause."""
+    natt = med_nattpaus(item)
+    origin = item.period_start or item.punkter[0][0]
+    t0 = min(origin, item.punkter[0][0])
+    t1 = max(item.reset_tid, item.punkter[-1][0])
+    mattad = ""
+    if item.kalla.startswith("codex:") and item.punkter:
+        mattad = f" last measured at {_local(item.punkter[-1][0]).strftime('%H:%M')}"
+    return {
+        "kalla": item.kalla,
+        "namn": source_label(item.kalla),
+        "serie": series_class(item.kalla),
+        "punkter": [[_ms(t), pct] for t, pct in item.punkter],
+        "origin": _ms(origin),
+        "start": _ms(item.period_start),
+        "reset": _ms(item.reset_tid),
+        "ankare": _ms(item.ankare),
+        "senaste": item.punkter[-1][1],
+        "t0": _ms(t0),
+        "t1": _ms(t1),
+        "p48": item.prognos_48h,
+        "mattad": mattad,
+        "codex": item.kalla.startswith("codex:"),
+        "natt": None if natt.prognos_procent is None else round(natt.prognos_procent, 6),
+        "nar": _ms(natt.nar_taket),
+    }
+
+
+def _har_natt(item: Prognos) -> bool:
+    """True when the night pause applies to this forecast and a plain forecast exists."""
+    return (
+        item.prognos_procent is not None
+        and item.period is not None
+        and nattpaus_tillampas(item.period)
+    )
+
+
+def _prognos_kort(item: Prognos, mark: str = "") -> str:
     namn = _esc(source_label(item.kalla))
     codex_not = f"<p class='meta'>{_esc(CODEX_NOT)}</p>" if item.kalla.startswith("codex:") else ""
     if item.utgangen:
         return (
-            "<article class='forecast'>"
+            f"<article class='forecast'{mark}>"
             f"<header><h3>{namn}</h3></header>"
             f"<p class='meta'>{_esc(EXPIRED_NOTE)}, no forecast.</p>"
             f"{codex_not}"
             "</article>"
         )
     if item.prognos_procent is None or item.reset_tid is None or item.linje_vid_start is None:
+        saknas = "no active hours yet" if mark and item.reset_tid is not None else "not enough data"
         return (
-            "<article class='forecast'>"
+            f"<article class='forecast'{mark}>"
             f"<header><h3>{namn}</h3></header>"
-            "<p class='meta'>not enough data</p>"
+            f"<p class='meta'>{saknas}</p>"
             "</article>"
         )
     if item.over_taket:
@@ -599,7 +659,7 @@ def _prognos_kort(item: Prognos) -> str:
     elif item.over_taket:
         text += " The cap is already reached."
     return (
-        f"<article class='forecast {klass}'>"
+        f"<article class='forecast {klass}'{mark}>"
         f"<header><h3>{namn}</h3><span class='pill'>{markering}</span></header>"
         f"<p class='meta'>{_esc(text)}</p>"
         f"{codex_not}"
@@ -803,6 +863,8 @@ def _stapel(rows: list[Row], now: datetime) -> str:
     forecast.update({item.kalla: item for item in femtimmarsprognoser(rows, now)})
     for kalla in tillagda:
         forecast.pop(kalla, None)
+    visa_natt = any(_har_natt(item) for item in forecast.values())
+    stapel_natt: list[dict[str, object]] = []
     sources = sorted(latest, key=_stapel_ordning)
     count = len(sources)
     # Same drawing area as before (208 px). Extra bottom room fits the new quota label.
@@ -841,9 +903,18 @@ def _stapel(rows: list[Row], now: datetime) -> str:
         "previously known sub-quotas are shown as new quota. The dashed part is the forecast at reset, green "
         "at or under 100% and red above. The line is 100%. Above 130% the bar is clipped and gets an arrow. "
         "Under the figures is the time left until reset, grey, and red if the forecast is over "
-        "100%.</p></details></div>",
+        "100%. Exclude night (00–08) leaves out the hours 00–08 local time when the forecast is "
+        "worked out, so the forecast follows the waking hours. It applies to periods longer than "
+        "a day; shorter windows such as Codex 5 h keep the plain forecast.</p></details></div>",
         "<div class='stapel-legend'><span><i class='lg-nu'></i>Used</span>"
-        "<span><i class='lg-prognos'></i>Forecast at reset</span></div>",
+        "<span><i class='lg-prognos'></i>Forecast at reset</span>"
+        + (
+            "<label class='nattpaus-val'><input type='checkbox' id='nattpaus'> "
+            "Exclude night (00–08)</label>"
+            if visa_natt
+            else ""
+        )
+        + "</div>",
         f"<svg class='stapel'{svg_style} viewBox='0 0 {bredd_hel} {height}' role='img' "
         "aria-label='Quota and forecast at reset'>",
         f"<rect class='chart-bg' x='0' y='0' width='{bredd_hel}' height='{height}'/>",
@@ -857,6 +928,10 @@ def _stapel(rows: list[Row], now: datetime) -> str:
         prognos = None if okand or item is None else item.prognos_procent
         cx = pad_l + slot * (index + 0.5)
         x = cx - bar_w / 2
+        kolumn_start = len(parts)
+        if prognos is not None and item is not None and _har_natt(item):
+            delar_kalla = _esc(source)
+            parts.append(f"<g class='natt-ankare' data-for='{delar_kalla}' data-del='ghost'></g>")
         if prognos is not None and prognos > min(current, _STAPEL_MAX) + 0.05:
             y_top = y_of(prognos)
             y_from = y_of(min(current, _STAPEL_MAX))
@@ -874,6 +949,8 @@ def _stapel(rows: list[Row], now: datetime) -> str:
                 parts.append(
                     f"<rect class='bar-nu' x='{x:.1f}' y='{y_cur:.1f}' width='{bar_w:.1f}' height='{solid_h:.1f}'/>"
                 )
+        if prognos is not None and item is not None and _har_natt(item):
+            parts.append(f"<g class='natt-ankare' data-for='{_esc(source)}' data-del='pil'></g>")
         if prognos is not None and prognos > _STAPEL_MAX + 1e-4:
             tip = y_of(_STAPEL_MAX)
             parts.append(
@@ -903,15 +980,27 @@ def _stapel(rows: list[Row], now: datetime) -> str:
                 f"<text class='bar-ny' x='{cx:.1f}' y='{y_ny:.1f}' text-anchor='middle'{ny_stil}>"
                 "new quota</text>"
             )
+        if prognos is not None and item is not None and _har_natt(item):
+            parts.append(f"<g class='natt-ankare' data-for='{_esc(source)}' data-del='text'></g>")
         if prognos_text is not None:
             parts.append(
                 f"<text class='bar-varde' x='{cx:.1f}' y='{y_prognos:.1f}' text-anchor='middle'{stil}>"
                 f"{_esc(prognos_text)}</text>"
             )
+        if prognos is not None and item is not None and _har_natt(item):
+            parts.append(f"<g class='natt-ankare' data-for='{_esc(source)}' data-del='kvar'></g>")
         parts.append(
             f"<text class='{kvar_klass}' x='{cx:.1f}' y='{y_tid:.1f}' text-anchor='middle'{stil}>"
             f"{_esc(kvar_text)}</text>"
         )
+        if prognos is not None and item is not None and _har_natt(item):
+            delar = parts[kolumn_start:]
+            stapel_natt.append(
+                _stapel_natt_post(
+                    source, delar, med_nattpaus(item).prognos_procent, current, x, bar_w, cx, y_of, stil,
+                    y_prognos, y_tid,
+                )
+            )
         if source in hoppade:
             alder_stil = f" style='font-size:{_css_px(min(9.0, font))}px'"
             alder_text = f"{format_alder(alder_sekunder(row.tid, now))} ago"
@@ -926,7 +1015,71 @@ def _stapel(rows: list[Row], now: datetime) -> str:
         f"<text class='axis' x='{pad_l - 6}' y='{y100 + 4:.1f}' text-anchor='end'>100 %</text>"
     )
     parts.append("</svg></section>")
+    if stapel_natt:
+        parts.append(_json_script("nattpaus-stapel", stapel_natt))
     return "".join(parts)
+
+
+def _json_script(element_id: str, data: object) -> str:
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    for ch in "<>&":
+        text = text.replace(ch, "\\u%04x" % ord(ch))
+    return f"<script type='application/json' id='{element_id}'>{text}</script>"
+
+
+def _stapel_natt_post(
+    source, delar, prognos, current, x, bar_w, cx, y_of, stil, y_prognos, y_tid
+) -> dict[str, object]:
+    """Night-pause markup for one column: forecast bar, arrow, forecast figure and time colour.
+
+    The page keeps the plain markup and puts it back when the toggle is off.
+    """
+    ghost = pil = ""
+    if prognos is not None and prognos > min(current, _STAPEL_MAX) + 0.05:
+        y_top = y_of(prognos)
+        y_from = y_of(min(current, _STAPEL_MAX))
+        ghost_h = y_from - y_top
+        if ghost_h > 0.4:
+            farg = "ok" if prognos <= 100 + 1e-4 else "over"
+            ghost = (
+                f"<rect class='bar-forecast {farg}' x='{x:.1f}' y='{y_top:.1f}' "
+                f"width='{bar_w:.1f}' height='{ghost_h:.1f}'/>"
+            )
+    if prognos is not None and prognos > _STAPEL_MAX + 1e-4:
+        tip = y_of(_STAPEL_MAX)
+        pil = (
+            f"<polygon class='bar-pil' points='{cx:.1f},{tip - 9:.1f} "
+            f"{cx - 4.5:.1f},{tip - 1:.1f} {cx + 4.5:.1f},{tip - 1:.1f}'/>"
+        )
+    if prognos is None:
+        text = ""
+    else:
+        if prognos > _STAPEL_MAX + 1e-4:
+            prognos_text = f"↑ {_fmt_pct(prognos)}"
+        else:
+            prognos_text = _fmt_pct(prognos)
+        text = (
+            f"<text class='bar-varde' x='{cx:.1f}' y='{y_prognos:.1f}' text-anchor='middle'{stil}>"
+            f"{_esc(prognos_text)}</text>"
+        )
+    kvar_text = ""
+    rak_kvar = next((d for d in delar if d.startswith("<text class='bar-kvar")), "")
+    if rak_kvar:
+        inne = rak_kvar[rak_kvar.index(">") + 1 : rak_kvar.rindex("</text>")]
+        kvar_klass = "bar-kvar over" if prognos is not None and prognos > 100 + 1e-4 else "bar-kvar"
+        kvar_text = (
+            f"<text class='{kvar_klass}' x='{cx:.1f}' y='{y_tid:.1f}' text-anchor='middle'{stil}>"
+            f"{inne}</text>"
+        )
+    rak_ghost = next((d for d in delar if "class='bar-forecast " in d), "")
+    rak_pil = next((d for d in delar if "class='bar-pil'" in d), "")
+    y_p = f"y='{y_prognos:.1f}'"
+    rak_text = next((d for d in delar if d.startswith("<text class='bar-varde'") and y_p in d), "")
+    return {
+        "kalla": source,
+        "rak": {"ghost": rak_ghost, "pil": rak_pil, "text": rak_text, "kvar": rak_kvar},
+        "natt": {"ghost": ghost, "pil": pil, "text": text, "kvar": kvar_text},
+    }
 
 
 def render(rows: list[Row], *, demo: bool = False, now: datetime | None = None) -> str:
@@ -998,6 +1151,8 @@ def render(rows: list[Row], *, demo: bool = False, now: datetime | None = None) 
   .bar-forecast {{ fill-opacity: 0.16; stroke-width: 1.5; stroke-dasharray: 4 3; }}
   .bar-forecast.ok {{ fill: var(--ok); stroke: var(--ok); }}
   .bar-forecast.over {{ fill: var(--over); stroke: var(--over); }}
+  .nattpaus-val {{ display: inline-flex; align-items: center; gap: 5px; margin-left: auto; cursor: pointer; user-select: none; }}
+  .nattpaus-val input {{ margin: 0; accent-color: var(--ink); }}
   .bar-pil {{ fill: var(--over); }}
   .bar-varde {{ fill: var(--ink); font-size: 11px; font-family: "Avenir Next", "Segoe UI", sans-serif; }}
   .bar-ny {{ fill: var(--ink); font-size: 9px; font-family: "Avenir Next", "Segoe UI", sans-serif; }}
@@ -1038,6 +1193,7 @@ def render(rows: list[Row], *, demo: bool = False, now: datetime | None = None) 
   {_table(rows, "week", "Utilization per week")}
   {_table(rows, "month", "Utilization per month")}
 </main>
+{_nattpaus_script()}
 </body>
 </html>
 """
@@ -1050,3 +1206,7 @@ def write_html(path, rows: list[Row], *, demo: bool = False, now: datetime | Non
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+def _nattpaus_script() -> str:
+    return '<script>\n(function () {\n  var box = document.getElementById("nattpaus");\n  if (!box) return;\n  var key = "ai-meter-exclude-night";\n  var CODEX_NOTE = "Codex CLI only, may underestimate: the figure updates only when Codex CLI runs, so Hermes use of the same ChatGPT quota in between is not shown.";\n  function readData(id) {\n    var el = document.getElementById(id);\n    if (!el) return [];\n    try { return JSON.parse(el.textContent || "[]"); } catch (e) { return []; }\n  }\n  function svgNode(html) {\n    if (!html) return null;\n    var doc = new DOMParser().parseFromString("<body><svg>" + html + "</svg></body>", "text/html");\n    var first = doc.body.firstElementChild.firstElementChild;\n    return first ? document.importNode(first, true) : null;\n  }\n  function htmlNode(html) {\n    var t = document.createElement("template");\n    t.innerHTML = html;\n    return t.content.firstElementChild;\n  }\n  function esc(s) {\n    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\'/g, "&#x27;").replace(/"/g, "&quot;");\n  }\n  function pct(v) { return v.toFixed(1) + "%"; }\n  function pad(n) { return (n < 10 ? "0" : "") + n; }\n  function localText(ms) {\n    var d = new Date(ms);\n    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());\n  }\n  function differs(a, b) {\n    var base = Math.max(Math.abs(a), Math.abs(b));\n    return base > 1e-9 && Math.abs(a - b) / base > 0.2;\n  }\n\n  // Usage chart: each column with a night-pause variant has empty anchor groups\n  // right before its forecast bar, arrow, forecast figure and time left.\n  var bars = readData("nattpaus-stapel");\n  function anchor(kalla, del) {\n    var all = document.querySelectorAll("g.natt-ankare");\n    for (var i = 0; i < all.length; i++) {\n      if (all[i].getAttribute("data-for") === kalla && all[i].getAttribute("data-del") === del) return all[i];\n    }\n    return null;\n  }\n  function setNext(kalla, del, html) {\n    var a = anchor(kalla, del);\n    if (!a) return;\n    var next = a.nextElementSibling;\n    var owns = {ghost: "bar-forecast", pil: "bar-pil", text: "bar-varde", kvar: "bar-kvar"}[del];\n    if (next && next.classList.contains(owns)) {\n      next.remove();\n    }\n    var node = svgNode(html);\n    if (node) a.parentNode.insertBefore(node, a.nextSibling);\n  }\n  function applyBars(night) {\n    bars.forEach(function (b) {\n      var v = night ? b.natt : b.rak;\n      setNext(b.kalla, "ghost", v.ghost);\n      setNext(b.kalla, "pil", v.pil);\n      setNext(b.kalla, "text", v.text);\n      setNext(b.kalla, "kvar", v.kvar);\n    });\n  }\n\n  // Weekly cards.\n  var weeks = readData("nattpaus-vecka");\n  var saved = {};\n  var W = 760, PL = 42, PR = 16, PT = 16, PB = 32, H = 168;\n  function findCard(kalla) {\n    var all = document.querySelectorAll("article.forecast[data-kalla]");\n    for (var i = 0; i < all.length; i++) if (all[i].getAttribute("data-kalla") === kalla) return all[i];\n    return null;\n  }\n  function axisLabels(article) {\n    var out = "";\n    var labels = article.querySelectorAll("svg text.axis");\n    for (var i = 0; i < labels.length; i++) {\n      if (labels[i].textContent !== "100 %") out += labels[i].outerHTML;\n    }\n    return out;\n  }\n  function weekSvg(c, f, nar) {\n    var span = (c.t1 - c.t0) || 1;\n    var vals = c.punkter.map(function (p) { return p[1]; }).concat([f, 0, 100]);\n    var yMin = Math.min.apply(null, vals), yMax = Math.max.apply(null, vals);\n    var padv = (yMax - yMin) * 0.08 || 1;\n    if (yMin < 0) yMin -= padv;\n    yMax += padv;\n    function xOf(t) { return PL + (W - PL - PR) * ((t - c.t0) / span); }\n    function yOf(v) {\n      var inner = H - PT - PB;\n      var cl = Math.min(Math.max(v, yMin), yMax);\n      return PT + inner * (1 - (cl - yMin) / (yMax - yMin));\n    }\n    var col = f > 100 + 1e-4 ? "over" : "ok";\n    var actual = c.punkter.map(function (p) { return xOf(p[0]).toFixed(1) + "," + yOf(p[1]).toFixed(1); }).join(" ");\n    var y100 = yOf(100);\n    var out = "<svg viewBox=\'0 0 " + W + " " + H + "\' role=\'img\' aria-label=\'" + esc(c.namn + ", forecast " + pct(f)) + "\'>";\n    out += "<rect class=\'chart-bg\' x=\'0\' y=\'0\' width=\'" + W + "\' height=\'" + H + "\'></rect>";\n    out += "<line class=\'cap-line\' x1=\'" + PL + "\' y1=\'" + y100.toFixed(1) + "\' x2=\'" + (W - PR) + "\' y2=\'" + y100.toFixed(1) + "\'></line>";\n    out += "<text class=\'axis\' x=\'" + (W - PR) + "\' y=\'" + Math.max(PT + 11, y100 - 4).toFixed(1) + "\' text-anchor=\'end\'>100 %</text>";\n    out += "<polyline class=\'" + c.serie + "\' fill=\'none\' stroke-width=\'2.2\' points=\'" + actual + "\'></polyline>";\n    out += "<polyline class=\'forecast-" + "line linje-" + col + "\' points=\'" + xOf(c.origin).toFixed(1) + "," + yOf(0).toFixed(1) + " " + xOf(c.reset).toFixed(1) + "," + yOf(f).toFixed(1) + "\'></polyline>";\n    c.punkter.forEach(function (p) {\n      out += "<circle class=\'" + c.serie + " dot\' cx=\'" + xOf(p[0]).toFixed(1) + "\' cy=\'" + yOf(p[1]).toFixed(1) + "\' r=\'2.6\'></circle>";\n    });\n    out += "<circle class=\'dot-" + col + "\' cx=\'" + xOf(c.reset).toFixed(1) + "\' cy=\'" + yOf(f).toFixed(1) + "\' r=\'3.4\'></circle>";\n    if (nar !== null && nar !== undefined && c.t0 <= nar && nar <= c.t1) {\n      out += "<circle class=\'dot-" + col + "\' cx=\'" + xOf(nar).toFixed(1) + "\' cy=\'" + y100.toFixed(1) + "\' r=\'3.2\'></circle>";\n    }\n    return out + "</svg>";\n  }\n  function applyWeeks(night) {\n    weeks.forEach(function (c) {\n      var article = findCard(c.kalla);\n      if (!article) return;\n      if (!(c.kalla in saved)) saved[c.kalla] = article.outerHTML;\n      if (!night) {\n        article.parentNode.replaceChild(htmlNode(saved[c.kalla]), article);\n        return;\n      }\n      var codex = c.codex ? "<p class=\'meta\'>" + esc(CODEX_NOTE) + "</p>" : "";\n      var html;\n      var head = "<article class=\'forecast";\n      if (c.natt === null || c.natt === undefined) {\n        html = head + "\' data-kalla=\'" + esc(c.kalla) + "\'><header><h3>" + esc(c.namn) + "</h3></header><p class=\'meta\'>no active hours yet</p>" + codex + "</article>";\n      } else {\n        var f = c.natt, over = f > 100 + 1e-4;\n        var mark = over ? "over " + "the cap" : (f < 100 - 1e-4 ? "under " + "the cap" : "at " + "the cap");\n        var text = "Forecast " + pct(f) + c.mattad + " at reset " + localText(c.reset) + ".";\n        if (c.p48 !== null && c.p48 !== undefined && differs(f, c.p48)) text += " The last " + "48 hours project " + pct(c.p48) + ".";\n        if (over && c.nar !== null && c.nar !== undefined) text += " The cap is reached " + localText(c.nar) + ".";\n        else if (over) text += " The cap is already reached.";\n        var labels = axisLabels(article);\n        if (!labels && saved[c.kalla]) labels = axisLabels(htmlNode(saved[c.kalla]));\n        var svg = weekSvg(c, f, over ? c.nar : null).replace("</svg>", labels + "</svg>");\n        html = head + (over ? " over" : " ok") + "\' data-kalla=\'" + esc(c.kalla) + "\'><header><h3>" + esc(c.namn) + "</h3><span class=\'pill\'>" + mark + "</span></header><p class=\'meta\'>" + esc(text) + "</p>" + codex + svg + "</article>";\n      }\n      article.parentNode.replaceChild(htmlNode(html), article);\n    });\n  }\n\n  function apply() {\n    applyBars(box.checked);\n    applyWeeks(box.checked);\n    try { localStorage.setItem(key, box.checked ? "1" : "0"); } catch (e) {}\n  }\n  try { box.checked = localStorage.getItem(key) === "1"; } catch (e) {}\n  box.addEventListener("change", apply);\n  if (box.checked) apply();\n})();\n</script>'
