@@ -19,8 +19,10 @@ from the main forecast.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+import os
+from dataclasses import dataclass, replace
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from ai_meter.aggregate import RESET_DROP
 from ai_meter.db import Row
@@ -47,6 +49,146 @@ class Prognos:
     prognos_48h: float | None = None
     period_start: datetime | None = None
     utgangen: bool = False
+    # Time the average rate is measured up to (latest sample, or now for Codex).
+    ankare: datetime | None = None
+    period: timedelta | None = None
+
+
+# Night pause for the forecast. Local clock time; a pause may cross midnight.
+NATT_START = time(0, 0)
+NATT_SLUT = time(8, 0)
+ETT_DYGN = timedelta(hours=24)
+
+
+def lokal_tidszon():
+    """The local zone with daylight saving rules (ZoneInfo), not a fixed offset."""
+    namn = os.environ.get("TZ", "").strip().lstrip(":")
+    if not namn:
+        try:
+            mal = os.path.realpath("/etc/localtime")
+            if "zoneinfo/" in mal:
+                namn = mal.split("zoneinfo/", 1)[1]
+        except OSError:
+            namn = ""
+    if namn:
+        try:
+            return ZoneInfo(namn)
+        except Exception:  # noqa: BLE001 - unknown zone name, fall back
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _paus_per_dygn(paus_start: time, paus_slut: time) -> float:
+    a = paus_start.hour * 3600 + paus_start.minute * 60 + paus_start.second
+    b = paus_slut.hour * 3600 + paus_slut.minute * 60 + paus_slut.second
+    if a == b:
+        return 0.0
+    return float(b - a) if b > a else float(86400 - a + b)
+
+
+def nattpaus_tillampas(period: timedelta, paus_start: time = NATT_START, paus_slut: time = NATT_SLUT) -> bool:
+    """Night pause only for periods longer than one day that contain both pause and active time.
+
+    A short window (for example Codex 5 h) keeps the plain clock-time forecast: inside
+    a window shorter than a day the pause would cover the whole window or shift the
+    rate depending only on the time of day.
+    """
+    paus = _paus_per_dygn(paus_start, paus_slut)
+    return period > ETT_DYGN and 0 < paus < 86400
+
+
+def aktiva_sekunder(
+    start: datetime,
+    slut: datetime,
+    paus_start: time = NATT_START,
+    paus_slut: time = NATT_SLUT,
+    tz=None,
+) -> float:
+    """Seconds between start and slut that do not fall inside the daily pause (local time).
+
+    The pause is [paus_start, paus_slut) on the local clock, crossing midnight when
+    paus_slut <= paus_start. Real elapsed seconds are used, so a daylight saving
+    change shortens or lengthens the night as the clock does.
+    """
+    start = _aware(start)
+    slut = _aware(slut)
+    if slut <= start:
+        return 0.0
+    total = (slut - start).total_seconds()
+    if _paus_per_dygn(paus_start, paus_slut) <= 0:
+        return total
+    zon = tz or lokal_tidszon()
+    forsta = start.astimezone(zon).date() - timedelta(days=1)
+    sista = slut.astimezone(zon).date() + timedelta(days=1)
+    paus = 0.0
+    dag = forsta
+    while dag <= sista:
+        a = datetime.combine(dag, paus_start, tzinfo=zon)
+        slutdag = dag if paus_slut > paus_start else dag + timedelta(days=1)
+        b = datetime.combine(slutdag, paus_slut, tzinfo=zon)
+        lo = max(a.timestamp(), start.timestamp())
+        hi = min(b.timestamp(), slut.timestamp())
+        if hi > lo:
+            paus += hi - lo
+        dag += timedelta(days=1)
+    return max(0.0, total - paus)
+
+
+def _nar_aktiva_sekunder(start: datetime, behov: float, paus_start: time, paus_slut: time, tz) -> datetime:
+    """Earliest time t >= start where aktiva_sekunder(start, t) == behov."""
+    lo = _aware(start).timestamp()
+    hi = lo + max(behov, 1.0)
+    while aktiva_sekunder(start, datetime.fromtimestamp(hi, timezone.utc), paus_start, paus_slut, tz) < behov:
+        hi = lo + (hi - lo) * 2
+    for _ in range(60):
+        mitt = (lo + hi) / 2
+        if aktiva_sekunder(start, datetime.fromtimestamp(mitt, timezone.utc), paus_start, paus_slut, tz) >= behov:
+            hi = mitt
+        else:
+            lo = mitt
+    return datetime.fromtimestamp(hi, timezone.utc)
+
+
+def med_nattpaus(
+    item: Prognos,
+    paus_start: time = NATT_START,
+    paus_slut: time = NATT_SLUT,
+    tz=None,
+) -> Prognos:
+    """The same forecast with the daily night pause excluded from elapsed and total time.
+
+    forecast = latest percent * active seconds in the period / active seconds elapsed.
+    Returns the item unchanged when the pause does not apply or there is no forecast.
+    Returns a copy without a forecast when no active time has elapsed yet.
+    """
+    if (
+        item.prognos_procent is None
+        or item.period_start is None
+        or item.reset_tid is None
+        or item.ankare is None
+        or item.period is None
+        or not item.punkter
+        or not nattpaus_tillampas(item.period, paus_start, paus_slut)
+    ):
+        return item
+    start = item.period_start
+    aktiv_total = aktiva_sekunder(start, item.reset_tid, paus_start, paus_slut, tz)
+    aktiv_gattu = aktiva_sekunder(start, min(item.ankare, item.reset_tid), paus_start, paus_slut, tz)
+    if aktiv_total <= 0 or aktiv_gattu <= 0:
+        return replace(item, takt_per_timme=None, prognos_procent=None, nar_taket=None, over_taket=False)
+    senaste = item.punkter[-1][1]
+    prognos = senaste * aktiv_total / aktiv_gattu
+    over = prognos > _TAK + 1e-4
+    nar = None
+    if over and senaste > 1e-12:
+        nar = _nar_aktiva_sekunder(start, _TAK * aktiv_gattu / senaste, paus_start, paus_slut, tz)
+    return replace(
+        item,
+        takt_per_timme=senaste / aktiv_gattu * 3600.0,
+        prognos_procent=prognos,
+        nar_taket=nar,
+        over_taket=over,
+    )
 
 
 def skiljer_sig(a: float, b: float) -> bool:
@@ -135,6 +277,8 @@ def _en_prognos(
         over_taket=over,
         prognos_48h=_prognos_48h(samples, reset),
         period_start=period_start,
+        ankare=anchor,
+        period=period,
     )
 
 
